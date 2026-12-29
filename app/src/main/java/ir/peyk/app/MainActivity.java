@@ -5,51 +5,54 @@ import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
-import org.json.JSONArray;
-import org.json.JSONObject;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.util.Scanner;
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
+import com.chaquo.python.android.AndroidPlatform;
+import java.security.SecureRandom;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
+    static final String BOTFATHER = "BotFather";
+    static final String TEMPLATE =
+        "# این تابع هر بار که به بات پیام داده می‌شود اجرا می‌شود.\n"
+        + "# مقداری که برگردانده شود، جواب بات است.\n"
+        + "def on_message(text):\n"
+        + "    if \"سلام\" in text:\n"
+        + "        return \"سلام! 👋\"\n"
+        + "    return \"پیام شما: \" + text\n";
+
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private Store store;
     private SharedPreferences prefs;
-    private int screen; // changes on each screen, so late replies are ignored
-    private String peer;
-    private long lastId;
-    private Runnable poll;
+    private String openPeer;
+    private LinearLayout msgBox;
+    private ScrollView scroll;
 
-    interface Done { void run(JSONObject r) throws Exception; }
-
-    @Override public void onCreate(Bundle b) {
+    @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        if (!Python.isStarted()) Python.start(new AndroidPlatform(this));
+        store = new Store(this);
         prefs = getSharedPreferences("peyk", MODE_PRIVATE);
-        if (prefs.getString("token", null) == null) showLogin(); else showChats();
+        showList();
     }
 
-    @Override protected void onPause() { super.onPause(); if (poll != null) ui.removeCallbacks(poll); }
-    @Override protected void onResume() { super.onResume(); if (poll != null) { ui.removeCallbacks(poll); ui.post(poll); } }
-    @Override protected void onDestroy() { super.onDestroy(); ui.removeCallbacksAndMessages(null); io.shutdown(); }
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        io.shutdown();
+    }
 
     @Override public void onBackPressed() {
-        if (peer != null) showChats(); else super.onBackPressed();
+        if (openPeer != null) showList(); else super.onBackPressed();
     }
 
     private LinearLayout page(String title) {
-        screen++;
-        peer = null;
-        if (poll != null) ui.removeCallbacks(poll);
-        poll = null;
+        openPeer = null;
+        msgBox = null;
         setTitle(title);
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
@@ -59,155 +62,122 @@ public class MainActivity extends Activity {
         return l;
     }
 
-    private EditText input(LinearLayout l, String hint, int type) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setInputType(type);
-        l.addView(e);
-        return e;
-    }
-
-    private Button button(LinearLayout l, String text, View.OnClickListener c) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setOnClickListener(c);
-        l.addView(b);
-        return b;
-    }
-
-    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
-
-    private void api(String method, String path, JSONObject body, Done done) {
-        final int at = screen;
-        final String base = prefs.getString("server", "");
-        final String token = prefs.getString("token", null);
-        io.execute(() -> {
-            try {
-                HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection();
-                c.setRequestMethod(method);
-                c.setConnectTimeout(8000);
-                c.setReadTimeout(15000);
-                if (token != null) c.setRequestProperty("Authorization", "Bearer " + token);
-                if (body != null) {
-                    c.setDoOutput(true);
-                    c.setRequestProperty("Content-Type", "application/json");
-                    try (OutputStream o = c.getOutputStream()) {
-                        o.write(body.toString().getBytes(StandardCharsets.UTF_8));
-                    }
-                }
-                int status = c.getResponseCode();
-                InputStream in = status < 400 ? c.getInputStream() : c.getErrorStream();
-                String text;
-                try (Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A")) { text = s.hasNext() ? s.next() : "{}"; }
-                JSONObject r = new JSONObject(text);
-                ui.post(() -> {
-                    if (at != screen) return;
-                    try {
-                        if (status == 401) { prefs.edit().remove("token").apply(); showLogin(); }
-                        else if (status >= 400) toast(r.optString("error", "خطا"));
-                        else done.run(r);
-                    } catch (Exception e) { toast("خطا"); }
-                });
-            } catch (Exception e) {
-                ui.post(() -> { if (at == screen) toast("اتصال به سرور برقرار نشد"); });
-            }
-        });
-    }
-
-    private static JSONObject json(String... kv) {
-        JSONObject o = new JSONObject();
-        try { for (int i = 0; i < kv.length; i += 2) o.put(kv[i], kv[i + 1]); } catch (Exception ignored) { }
-        return o;
-    }
-
-    private void showLogin() {
-        LinearLayout l = page("ورود به پیک");
-        EditText server = input(l, "آدرس سرور", InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_CLASS_TEXT);
-        server.setText(prefs.getString("server", "http://"));
-        EditText phone = input(l, "شماره موبایل", InputType.TYPE_CLASS_PHONE);
-        button(l, "دریافت کد", v -> {
-            prefs.edit().putString("server", server.getText().toString().trim().replaceAll("/+$", "")).apply();
-            String p = phone.getText().toString();
-            api("POST", "/code", json("phone", p), r -> showCode(p));
-        });
-    }
-
-    private void showCode(String phone) {
-        LinearLayout l = page("کد تأیید");
-        EditText code = input(l, "کد ۵ رقمی", InputType.TYPE_CLASS_NUMBER);
-        button(l, "ورود", v -> api("POST", "/verify", json("phone", phone, "code", code.getText().toString()), r -> {
-            prefs.edit().putString("token", r.getString("token")).apply();
-            showChats();
-        }));
-        button(l, "تغییر شماره", v -> showLogin());
-    }
-
-    private void showChats() {
+    private void showList() {
         LinearLayout l = page("پیک");
-        EditText phone = input(l, "شماره برای گفت‌وگوی جدید", InputType.TYPE_CLASS_PHONE);
-        button(l, "شروع گفت‌وگو", v -> {
-            String p = phone.getText().toString().trim();
-            if (!p.isEmpty()) showChat(p);
-        });
+        ScrollView sv = new ScrollView(this);
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        ScrollView sv = new ScrollView(this);
         sv.addView(list);
         l.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
-        poll = new Runnable() {
-            public void run() {
-                api("GET", "/chats", null, r -> {
-                    list.removeAllViews();
-                    JSONArray a = r.getJSONArray("chats");
-                    for (int i = 0; i < a.length(); i++) {
-                        JSONObject c = a.getJSONObject(i);
-                        String p = c.getString("phone");
-                        button(list, p + "\n" + c.getString("last"), v -> showChat(p)).setMaxLines(2);
-                    }
-                });
-                ui.postDelayed(this, 4000);
-            }
-        };
-        ui.post(poll);
+        addPeerButton(list, BOTFATHER);
+        for (String name : store.botNames()) addPeerButton(list, name);
     }
 
-    private void showChat(String p) {
-        LinearLayout l = page(p);
-        peer = p;
-        lastId = 0;
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        ScrollView sv = new ScrollView(this);
-        sv.addView(list);
-        l.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
-        EditText text = input(l, "پیام", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        Done show = r -> {
-            JSONArray a = r.getJSONArray("messages");
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject m = a.getJSONObject(i);
-                if (m.getLong("id") <= lastId) continue;
-                lastId = m.getLong("id");
-                TextView t = new TextView(this);
-                t.setText(m.getString("text"));
-                t.setTextSize(17);
-                t.setPadding(24, 16, 24, 16);
-                t.setBackgroundColor(m.getBoolean("mine") ? 0xFFD6F5D6 : 0xFFEEEEEE);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-                lp.gravity = m.getBoolean("mine") ? Gravity.START : Gravity.END;
-                lp.setMargins(0, 8, 0, 8);
-                list.addView(t, lp);
-                sv.post(() -> sv.fullScroll(View.FOCUS_DOWN));
-            }
-        };
-        Runnable load = () -> api("GET", "/messages?peer=" + android.net.Uri.encode(p) + "&after=" + lastId, null, show);
-        button(l, "ارسال", v -> {
-            String s = text.getText().toString().trim();
-            if (s.isEmpty()) return;
-            api("POST", "/send", json("to", p, "text", s), r -> { text.setText(""); load.run(); });
+    private void addPeerButton(LinearLayout list, String peer) {
+        Button b = new Button(this);
+        b.setText(BOTFATHER.equals(peer) ? "BotFather" : "@" + peer);
+        b.setOnClickListener(v -> openChat(peer));
+        list.addView(b);
+    }
+
+    private void openChat(String peer) {
+        LinearLayout l = page(BOTFATHER.equals(peer) ? "BotFather" : "@" + peer);
+        openPeer = peer;
+        scroll = new ScrollView(this);
+        msgBox = new LinearLayout(this);
+        msgBox.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(msgBox);
+        l.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        EditText input = new EditText(this);
+        input.setHint("پیام");
+        l.addView(input);
+        Button send = new Button(this);
+        send.setText("ارسال");
+        send.setOnClickListener(v -> {
+            String t = input.getText().toString().trim();
+            if (t.isEmpty()) return;
+            input.setText("");
+            send(peer, t);
         });
-        poll = new Runnable() {
-            public void run() { load.run(); ui.postDelayed(this, 2000); }
-        };
-        ui.post(poll);
+        l.addView(send);
+        render(peer);
+    }
+
+    private void render(String peer) {
+        if (msgBox == null || !peer.equals(openPeer)) return;
+        msgBox.removeAllViews();
+        for (String[] m : store.messages(peer)) {
+            boolean mine = "1".equals(m[0]);
+            TextView t = new TextView(this);
+            t.setText(m[1]);
+            t.setTextSize(17);
+            t.setPadding(24, 16, 24, 16);
+            t.setBackgroundColor(mine ? 0xFFD6F5D6 : 0xFFEEEEEE);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.gravity = mine ? Gravity.START : Gravity.END;
+            lp.setMargins(0, 8, 0, 8);
+            msgBox.addView(t, lp);
+        }
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void send(String peer, String text) {
+        store.add(peer, true, text);
+        render(peer);
+        if (BOTFATHER.equals(peer)) {
+            store.add(peer, false, botFather(text));
+            render(peer);
+            return;
+        }
+        String script = store.script(peer);
+        io.execute(() -> {
+            String reply;
+            try {
+                PyObject runner = Python.getInstance().getModule("runner");
+                reply = runner.callAttr("run_bot", script, text).toString();
+            } catch (Throwable e) {
+                reply = "خطا در اجرای بات: " + e.getMessage();
+            }
+            String r = reply;
+            ui.post(() -> {
+                store.add(peer, false, r);
+                render(peer);
+            });
+        });
+    }
+
+    private String botFather(String raw) {
+        String t = raw.trim();
+        String step = prefs.getString("bf_step", "");
+        if (t.equals("/start") || t.equals("/help")) return "سلام! با /newbot یک بات جدید بسازید.";
+        if (t.equals("/newbot")) {
+            prefs.edit().putString("bf_step", "name").apply();
+            return "اسم کاربری بات را بفرستید: حروف انگلیسی، عدد و _، حداقل ۳ کاراکتر و شروع با حرف.";
+        }
+        if (step.equals("name")) {
+            if (!t.matches("[A-Za-z][A-Za-z0-9_]{2,31}")) return "اسم نامعتبر است. دوباره بفرستید.";
+            if (store.hasBot(t) || t.equalsIgnoreCase(BOTFATHER)) return "این اسم قبلاً گرفته شده. اسم دیگری بفرستید.";
+            prefs.edit().putString("bf_step", "script").putString("bf_name", t).apply();
+            return "حالا کد پایتون بات را بفرستید (تابع on_message). یا بنویسید «پیش‌فرض».";
+        }
+        if (step.equals("script")) {
+            String name = prefs.getString("bf_name", "");
+            String script = t.equals("پیش‌فرض") ? TEMPLATE : raw;
+            String token = newToken();
+            store.createBot(name, token, script);
+            prefs.edit().remove("bf_step").remove("bf_name").apply();
+            return "بات ساخته شد!\nاسم: @" + name + "\nشناسه: " + token
+                + "\nاز فهرست گفت‌وگوها بازش کنید.";
+        }
+        return "دستور نامشخص. برای ساخت بات /newbot را بفرستید.";
+    }
+
+    private static String newToken() {
+        byte[] b = new byte[16];
+        new SecureRandom().nextBytes(b);
+        StringBuilder s = new StringBuilder();
+        for (byte x : b) s.append(String.format("%02x", x));
+        return s.toString();
     }
 }
